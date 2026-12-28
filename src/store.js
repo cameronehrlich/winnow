@@ -1181,7 +1181,7 @@ export function listEmailItems({ state = 'all', account = '', accounts, cursor =
   const pageWhere = `WHERE ${pageFilters.join(' AND ')}`;
   const rows = getDb().prepare(`
     WITH ranked_threads AS (
-      SELECT email_items.*,
+      SELECT id, processed_at, mailbox_state,
         COUNT(*) OVER (
           PARTITION BY account,
             CASE
@@ -1206,11 +1206,15 @@ export function listEmailItems({ state = 'all', account = '', accounts, cursor =
         ) AS thread_rank
       FROM email_items
       ${sourceWhere}
+    ), page AS (
+      SELECT * FROM ranked_threads
+      ${pageWhere}
+      ORDER BY processed_at DESC, id DESC
+      LIMIT @limit
     )
-    SELECT * FROM ranked_threads
-    ${pageWhere}
-    ORDER BY processed_at DESC, id DESC
-    LIMIT @limit
+    SELECT e.*, p.tracked_thread_message_count, p.unread_thread_message_count
+    FROM page p JOIN email_items e ON e.id = p.id
+    ORDER BY p.processed_at DESC, p.id DESC
   `).all({ ...params, limit: boundedLimit + 1 });
 
   const hasMore = rows.length > boundedLimit;

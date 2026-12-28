@@ -367,14 +367,9 @@ export function getStats() {
   };
 }
 
-export function pruneOldResults(daysToKeep = 7) {
-  updateState(state => {
-    const cutoff = new Date(Date.now() - daysToKeep * 86400000).toISOString();
-    state.scanResults = state.scanResults.filter(r => r.processedAt > cutoff);
-
-    // Also prune processedIds to prevent unbounded growth — keep last 5000
-    if (state.processedIds.length > 5000) {
-      state.processedIds = state.processedIds.slice(-5000);
-    }
-  });
+// Prune inside the scan's existing locked write, not a second read/rename.
+export function pruneScanState(state, daysToKeep = 7) {
+  const cutoff = new Date(Date.now() - daysToKeep * 86400000).toISOString();
+  state.scanResults = state.scanResults.filter(r => r.processedAt > cutoff);
+  if (state.processedIds.length > 5000) state.processedIds = state.processedIds.slice(-5000);
 }

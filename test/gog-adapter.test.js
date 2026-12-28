@@ -17,6 +17,13 @@ function fakeAdapter(responses) {
 }
 
 describe('GogAdapter assistant primitives', () => {
+  it('does not report malformed, truncated, or unidentified snapshots as complete', async () => {
+    const { adapter } = fakeAdapter([{}, { messages: [{}] }, { messages: 'bad' },
+      { messages: [], nextPageToken: 'more' }, { messages: [] }]);
+    for (const complete of [false, false, false, false, true]) {
+      assert.equal((await adapter.searchAllMailbox('me@example.com', 'in:inbox')).complete, complete);
+    }
+  });
   it('uses native Gmail draft commands and binds all composed text to flags', async () => {
     const { adapter, calls } = fakeAdapter([
       { drafts: [{ id: 'r-1', messageId: 'm1' }], nextPageToken: 'next' },

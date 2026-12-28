@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { scan } from '../src/scan.js';
 import { fullSyncGmailInbox, reconcileTrackedInbox, syncGmailMailbox, synchronizeGmailMailbox } from '../src/gmail-sync.js';
 import {
   closeStoreForTests,
@@ -23,6 +24,7 @@ let tempDir;
 beforeEach(() => {
   process.env.WINNOW_SKIP_LEGACY_IMPORT = '1';
   tempDir = mkdtempSync(join(tmpdir(), 'winnow-gmail-sync-'));
+  process.env.WINNOW_STATE_PATH = join(tempDir, 'state.json');
   configureDatabaseForTests(join(tempDir, 'winnow.db'));
 });
 
@@ -30,6 +32,7 @@ afterEach(() => {
   closeStoreForTests();
   rmSync(tempDir, { recursive: true, force: true });
   delete process.env.WINNOW_SKIP_LEGACY_IMPORT;
+  delete process.env.WINNOW_STATE_PATH;
 });
 
 function fullMessage({ id, labels, historyId = '99', internalDate = '1720000000000' }) {
@@ -41,6 +44,67 @@ function fullMessage({ id, labels, historyId = '99', internalDate = '17200000000
 }
 
 describe('durable Gmail synchronization', () => {
+  it('shares a single exact message and one labelled snapshot across history, scan and reconciliation', async () => {
+    const account = 'me@example.com';
+    setGmailHistoryCursor(account, '10');
+    setGmailFullSyncAt(account);
+    const calls = [];
+    const labels = ['INBOX','UNREAD'];
+    const adapter = {
+      ensureLabel: async () => true,
+      getHistory: async () => ({ historyId: '11', messages: ['m'] }),
+      getMessage: async () => {
+        calls.push('get');
+        return { ...fullMessage({ id: 'm', labels }),
+          htmlBody: '<a href="https://example.com/leave">Unsubscribe</a>' };
+      },
+      searchAllMailbox: async (_, query) => {
+        calls.push(query);
+        return { complete: true, messages: [{ id: 'm', labelIds: labels }] };
+      },
+    };
+    const result = await synchronizeGmailMailbox(account, {
+      adapter, scanQuery: 'in:inbox is:unread newer_than:1d',
+      scanFn: (user, opts) => scan(user, { ...opts, runHooks: false, sendPush: false, postToFeed: false,
+        classifyEmailFn: async message => {
+          assert.match(message.body, /Body is fetched/);
+          return { archive: false };
+        },
+      }),
+    });
+    assert.equal(result.classified, 1);
+    assert.deepEqual(calls, ['get', 'in:inbox']);
+    assert.equal(findEmailItemByGmail({ account, messageId: 'm' }).unsubscribeLink, 'https://example.com/leave');
+  });
+
+  it('keeps the cursor on partial failure, processes later messages, and does not retry an archive in the same tick', async () => {
+    const account = 'me@example.com';
+    setGmailHistoryCursor(account, '10');
+    setGmailFullSyncAt(account);
+    const writes = [];
+    const adapter = {
+      ensureLabel: async () => true,
+      getHistory: async () => ({ historyId: '11', messages: ['broken', 'a', 'b'] }),
+      getMessage: async (_, id) => {
+        if (id === 'broken') throw new Error('temporary read failure');
+        return fullMessage({ id, labels: ['INBOX', 'UNREAD'] });
+      },
+      modifyLabels: async (_, thread) => {
+        writes.push(thread);
+        if (thread === 't-a') throw new Error('temporary write failure');
+      },
+      searchAllMailbox: async () => ({ complete: true, messages: [{ id: 'a', labelIds: ['INBOX', 'UNREAD'] }] }),
+    };
+    await assert.rejects(synchronizeGmailMailbox(account, {
+      adapter, scanQuery: 'in:inbox is:unread newer_than:1d',
+      scanFn: (user, opts) => scan(user, { ...opts, runHooks: false, sendPush: false, postToFeed: false,
+        classifyEmailFn: async () => ({ archive: true }) }),
+    }));
+    assert.deepEqual(writes, ['t-a', 't-b']);
+    assert.equal(findEmailItemByGmail({ account, messageId: 'b' }).mailboxState, 'archived');
+    assert.equal(getGmailHistoryCursor(account), '10');
+  });
+
   it('imports read inbox mail conservatively and classifies missed unread mail', async () => {
     const classified = [];
     const adapter = {

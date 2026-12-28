@@ -172,8 +172,10 @@ export function getAccountEmails() {
   return getAccounts().map(a => a.email);
 }
 
+export const DEFAULT_SCAN_QUERY = 'in:inbox is:unread newer_than:1d';
+
 export function getScanSearchQuery(config = loadConfig()) {
-  return config.scan?.search_query || 'in:inbox is:unread newer_than:1d';
+  return config.scan?.search_query || DEFAULT_SCAN_QUERY;
 }
 
 export const DEFAULT_CLASSIFICATION_MODEL = 'gemini-3.1-flash-lite';

@@ -313,13 +313,12 @@ export class GogAdapter extends GmailAdapter {
       '--max', String(safeLimit), '--all',
       '--account', safeAccount,
     ]);
-    if (!data) return { messages: [], complete: false };
-    const rawMessages = Array.isArray(data) ? data : (data.messages || data.Messages || []);
+    const rawMessages = Array.isArray(data) ? data : (data?.messages ?? data?.Messages);
+    if (!Array.isArray(rawMessages)) return { messages: [], complete: false };
+    const messages = rawMessages.map(message => normalizeGogMessage(message, { includeBody: false }));
     return {
-      messages: Array.isArray(rawMessages)
-        ? rawMessages.map(message => normalizeGogMessage(message, { includeBody: false }))
-        : [],
-      complete: !String(data?.nextPageToken || data?.NextPageToken || ''),
+      messages,
+      complete: messages.every(m => m.id) && !String(data?.nextPageToken || data?.NextPageToken || ''),
     };
   }
 
@@ -332,11 +331,13 @@ export class GogAdapter extends GmailAdapter {
     if (!Number.isSafeInteger(safeLimit) || safeLimit < 1 || safeLimit > MAX_SYNC_RESULTS) {
       throw new RangeError(`limit must be an integer from 1 to ${MAX_SYNC_RESULTS}`);
     }
-    return await this.#runJson([
+    const data = await this.#runJson([
       'gmail', 'history', '--since', safeSince,
       '--max', String(safeLimit), '--all',
       '--account', safeAccount,
-    ]) || {};
+    ]);
+    if (!data) throw new Error('Invalid Gmail history response');
+    return data;
   }
 
   async getMessage(account, messageId) {

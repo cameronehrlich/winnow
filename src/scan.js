@@ -5,11 +5,11 @@ import { promisify } from 'node:util';
 import { GogAdapter, normalizeGogMessage } from './adapters/gog.js';
 import { findMatchingAssistantRule } from './assistant-rules.js';
 import { classifyEmail } from './classify.js';
-import { loadConfig, getAdapter, getScanSearchQuery, getAccountConfig } from './config.js';
+import { DEFAULT_SCAN_QUERY, loadConfig, getAdapter, getScanSearchQuery, getAccountConfig } from './config.js';
 import { loadAllRules } from './rules.js';
 import { listEffectiveExactRules, listOperatorActionRules } from './user-rules.js';
 import { ruleRevision } from './rule-revisions.js';
-import { loadState, updateState, isProcessed, markProcessed, pruneOldResults, claimProcessing, releaseProcessing, localDateString } from './state.js';
+import { loadState, updateState, markProcessed, pruneScanState, claimProcessing, releaseProcessing, localDateString } from './state.js';
 import { postEmailFeed } from './notify.js';
 import { maybeSendPushForEmail } from './push.js';
 import { appendEmailEvent, upsertEmailItemFromResult } from './store.js';
@@ -42,17 +42,7 @@ function shouldVerifyLabels(state, account) {
   return !Number.isFinite(verifiedAt) || (Date.now() - verifiedAt) > LABEL_VERIFICATION_TTL_MS;
 }
 
-async function getFullMessage(adapter, account, msg) {
-  try {
-    return await adapter.getMessage(account, msg.id || msg.threadId);
-  } catch (err) {
-    console.log(`[winnow] ⚠️ Could not fetch full message for ${msg.threadId || msg.id}: ${err.message}`);
-    return null;
-  }
-}
-
 function enrichMessageFromFull(msg, full) {
-  if (!full) return msg;
   const rawHeaders = [
     full.headers,
     full.payload?.headers,
@@ -84,26 +74,6 @@ function inferReadState(message, searchQuery = '') {
   if (labels.includes('UNREAD')) return 'unread';
   if (labels.length) return 'read';
   return /(?:^|\s)is:unread(?:\s|$)/i.test(searchQuery) ? 'unread' : 'unknown';
-}
-
-async function getUnsubscribeLink(adapter, account, msg, fullMessage = null) {
-  // Prefer the exact full message because it contains both RFC unsubscribe
-  // headers and semantically labelled footer links. Search results are often
-  // header-only and should be only a fallback.
-  for (const candidate of [fullMessage, msg]) {
-    const preferred = discoverUnsubscribeMethods(candidate).preferred;
-    if (preferred?.url) return preferred.url;
-  }
-
-  // If the caller could not fetch the full message, retry once here so a
-  // transient enrichment failure does not permanently hide the action.
-  try {
-    const full = await adapter.getMessage(account, msg.id || msg.threadId);
-    return discoverUnsubscribeMethods(full).preferred?.url || null;
-  } catch (err) {
-    console.log(`[winnow] ⚠️ Could not fetch unsubscribe link for ${msg.threadId || msg.id}: ${err.message}`);
-    return null;
-  }
 }
 
 export function classificationForAssistantRule(rule) {
@@ -157,13 +127,21 @@ export async function scan(account, opts = {}) {
   const shouldClaimProcessing = !dryRun && shouldRecordProcessing;
 
   let totalProcessed = 0;
-  let results = [];
+  const results = [];
+  const errors = [];
+  let processed;
 
   console.log(`[winnow] Scanning ${account}...`);
 
   // Ensure labels exist (skip if already verified in state)
   if (!dryRun) {
     const state = loadState();
+    // Skip already-handled mail in memory. The locked claim below
+    // remains authoritative for work another scan took after this snapshot.
+    if (shouldClaimProcessing && !skipProcessedCheck) {
+      processed = new Set(state.processedIds);
+      for (const id of opts.excludeIds || []) processed.add(id);
+    }
     if (shouldVerifyLabels(state, account)) {
       let verified = true;
       for (const label of Object.values(LABEL_MAP)) {
@@ -180,30 +158,42 @@ export async function scan(account, opts = {}) {
   }
 
   const suppliedMessages = Array.isArray(opts.messages) ? opts.messages : null;
-  const messages = suppliedMessages || await adapter.fetchUnread(account, searchQuery, maxMessages);
+  let messages = suppliedMessages;
+  // A complete unread snapshot is a superset of the default 24-hour query.
+  // If there is a gap, let Gmail enforce the time window, not local Date parsing.
+  const unread = opts.unreadSnapshot;
+  if (!messages && processed && unread && searchQuery === DEFAULT_SCAN_QUERY) {
+    if (unread.every(m => processed.has(m.id))) {
+      // Don't overwrite this tick's actual triage counts with an empty scan.
+      if (opts.excludeIds?.size) return [];
+      messages = unread;
+    } else if (unread.length > maxMessages) {
+      // Don't let an already processed first page starve older unread mail.
+      const page = await adapter.searchAllMailbox(account, searchQuery);
+      if (!page.complete) throw new Error('Incomplete Gmail scan');
+      messages = page.messages.filter(m => !processed.has(m.id)).slice(0, maxMessages);
+    }
+  }
+  messages ??= await adapter.fetchUnread(account, searchQuery, maxMessages);
   console.log(`[winnow] Found ${messages.length} ${suppliedMessages ? 'synchronized' : 'unread'} messages`);
 
   for (const msg of messages) {
     const messageKey = msg.id || msg.threadId;
-    if (!skipProcessedCheck && shouldClaimProcessing && isProcessed(messageKey)) {
-      continue;
-    }
-    const claimedProcessing = !skipProcessedCheck && shouldClaimProcessing;
-    if (claimedProcessing && !claimProcessing(messageKey)) {
-      continue;
-    }
+    if (processed && (processed.has(messageKey) || !claimProcessing(messageKey))) continue;
 
     try {
       console.log(`[winnow] Classifying: ${msg.subject || '(no subject)'}`);
 
-      const fullMessage = await getFullMessage(adapter, account, msg);
+      const hydrated = suppliedMessages && opts.hydrated;
+      const fullMessage = hydrated ? msg : await adapter.getMessage(account, messageKey);
+      const source = hydrated ? msg : normalizeGogMessage(fullMessage, { includeHtml: true });
+      // Retry a failed read on the next poll rather than archiving on the basis
+      // of a search snippet or caching a different message under this ID.
+      if (!source.id || source.id !== messageKey) throw new Error('Missing or mismatched Gmail message');
       // Reuse the Gmail read already needed for triage; never add provider work
       // or persist synthetic adapter fixtures in the production body cache.
-      if (!dryRun && fullMessage && adapter instanceof GogAdapter) {
-        const source = normalizeGogMessage(fullMessage, { includeHtml: true });
-        if (source.id && !source.labelIds.includes('DRAFT')) {
-          await emailBodyCache.write(emailBodyCache.key(account, source.id), source);
-        }
+      if (!dryRun && adapter instanceof GogAdapter && !source.labelIds.includes('DRAFT')) {
+        await emailBodyCache.write(emailBodyCache.key(account, source.id), source);
       }
       const enrichedMsg = enrichMessageFromFull(msg, fullMessage);
       // Assistant-created rules are deterministic, confirmed user policy. Load
@@ -217,7 +207,8 @@ export async function scan(account, opts = {}) {
       const classification = matchedAssistantRule
         ? classificationForAssistantRule(matchedAssistantRule)
         : await classify(enrichedMsg, { account });
-      const unsubscribeLink = await getUnsubscribeLink(adapter, account, enrichedMsg, fullMessage);
+      const unsubscribeLink = discoverUnsubscribeMethods(fullMessage).preferred?.url
+        || (!hydrated && discoverUnsubscribeMethods(enrichedMsg).preferred?.url) || null;
 
       const result = {
         ...classification,
@@ -228,7 +219,7 @@ export async function scan(account, opts = {}) {
         unsubscribeLink,
         account,
         readState: inferReadState(enrichedMsg, searchQuery),
-        attachments: fullMessage ? normalizeGogMessage(fullMessage).attachments : undefined,
+        attachments: source.attachments,
       };
 
       if (dryRun) {
@@ -278,13 +269,14 @@ export async function scan(account, opts = {}) {
             handledAt,
             ...(!result.ephemeral && result.appliedRule ? { appliedRule: result.appliedRule } : {}),
           };
-          markProcessed(messageKey, result);
           item = upsertEmailItemFromResult(result, {
             account,
             messageId: messageKey,
             threadId: msg.threadId,
             timestamp: handledAt,
           });
+          markProcessed(messageKey, result);
+          processed?.add(messageKey);
           result.emailItemId = item.id;
           appendEmailEvent('email.scanned', item, { source: 'scan', reason: result.reason });
           appendEmailEvent(result.archive ? 'email.auto_archived' : 'email.kept', item, {
@@ -323,15 +315,15 @@ export async function scan(account, opts = {}) {
       results.push(result);
       totalProcessed++;
     } catch (err) {
-      if (claimedProcessing) releaseProcessing(messageKey);
-      throw err;
+      if (processed && !processed.has(messageKey)) releaseProcessing(messageKey);
+      errors.push(err);
     }
   }
 
   if (!dryRun) {
-    pruneOldResults();
     // Track scan time + count for health checks and daily stats
     updateState(state => {
+      pruneScanState(state);
       const now = new Date().toISOString();
       const today = localDateString(now);
       state.lastScanTime = now;
@@ -342,6 +334,7 @@ export async function scan(account, opts = {}) {
         scannedAt: now,
         unreadFound: messages.length,
         processed: totalProcessed,
+        ...(errors.length ? { failed: errors.length } : {}),
       };
       if (!state.stats.daily) state.stats.daily = {};
       if (!state.stats.daily[today]) state.stats.daily[today] = {};
@@ -354,6 +347,9 @@ export async function scan(account, opts = {}) {
     });
   }
 
+  // Report failure only after giving independent messages their turn. Sync
+  // must not commit its cursor past an unsuccessful Gmail write.
+  if (errors.length) throw new AggregateError(errors, `${errors.length} message(s) failed during scan`);
   console.log(`[winnow] Scan complete. Processed ${totalProcessed} new emails.`);
   return results;
 }

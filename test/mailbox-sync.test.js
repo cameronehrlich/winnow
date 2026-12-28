@@ -3,6 +3,81 @@ import assert from 'node:assert/strict';
 import { createMailboxSync } from '../src/mailbox-sync.js';
 
 describe('mailbox sync coordinator', () => {
+  it('joins daemon and foreground work, and a blocked account does not block the next tick for others', async () => {
+    let finish;
+    const calls = [];
+    const coordinator = createMailboxSync({ sync: async (account, { scanQuery }) => {
+      calls.push([account, scanQuery]);
+      if (account === 'slow') await new Promise(resolve => { finish = resolve; });
+      return {};
+    } });
+    const tick = { scanQuery: 'is:unread', waitMs: 10, force: true };
+    await Promise.all([
+      coordinator.refresh(['slow','fast'], tick),
+      coordinator.refresh(['slow','fast'], { force: true, waitMs: 10 }),
+    ]);
+    await coordinator.refresh(['slow','fast'], tick);
+    assert.deepEqual(calls, [['slow','is:unread'], ['fast','is:unread'], ['fast','is:unread']]);
+    finish();
+    await coordinator.refresh(['slow']);
+  });
+
+  it('keeps a scheduled scan when the app started the refresh first', async () => {
+    const events = [];
+    const started = Promise.withResolvers();
+    const finished = Promise.withResolvers();
+    const coordinator = createMailboxSync({
+      sync: async (_account, { scanQuery }) => {
+        events.push(['refresh', scanQuery]);
+        started.resolve();
+        await finished.promise;
+        return {};
+      },
+      scanFn: async (account, { searchQuery }) => events.push([account, searchQuery]),
+    });
+    const app = coordinator.refresh(['a'], { force: true });
+    await started.promise;
+    const tick = () => coordinator.refresh(['a'], { force: true, scanQuery: 'is:unread' });
+    const pending = [app, tick(), tick()];
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(events, [['refresh', undefined]]);
+    finished.resolve();
+    await Promise.all(pending);
+    assert.deepEqual(events, [['refresh', undefined], ['a', 'is:unread']]);
+    assert.equal(coordinator.status('a').syncing, false);
+  });
+
+  it('serializes a custom scan interval with the same mailbox only', async () => {
+    let finish;
+    const order = [];
+    const coordinator = createMailboxSync({
+      scanFn: async account => {
+        order.push('scan ' + account);
+        await new Promise(resolve => { finish = resolve; });
+      },
+      sync: async account => { order.push('sync ' + account); return {}; },
+    });
+    const scanning = coordinator.refresh(['a'], { scanOnly: true, scanQuery: 'label:custom' });
+    const refresh = coordinator.refresh(['a','b']);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(order, ['scan a', 'sync b']);
+    finish();
+    await Promise.all([scanning, refresh]);
+    assert.deepEqual(order, ['scan a', 'sync b', 'sync a']);
+  });
+
+  it('reports a partial failure but still clears notifications for committed label changes', async () => {
+    const notifications = [];
+    const coordinator = createMailboxSync({
+      sync: async (_, { changes }) => {
+        changes.push({ id: 'read', readState: 'read' });
+        throw new Error('failed sibling');
+      },
+      notify: async payload => notifications.push(payload),
+    });
+    assert.equal((await coordinator.refresh(['a'])).state, 'error');
+    assert.deepEqual(notifications, [{ clearNotifications: [{ id: 'read', readState: 'read' }] }]);
+  });
   it('joins simultaneous refreshes and isolates slow accounts', async () => {
     let finish;
     const calls = [];
