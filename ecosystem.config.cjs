@@ -1,38 +1,25 @@
-const { readFileSync } = require('node:fs');
+const { existsSync, readFileSync } = require('node:fs');
 const { join } = require('node:path');
+const { parseEnv } = require('node:util');
+const { daemonEnvironment } = require('./bin/daemon-environment.cjs');
 
-function loadEnvFile() {
-  try {
-    return Object.fromEntries(
-      readFileSync(join(__dirname, '.env'), 'utf8')
-        .split(/\r?\n/)
-        .map((line) => line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)$/))
-        .filter(Boolean)
-        .map(([, key, value]) => [key, value.trim().replace(/^(['"])(.*)\1$/, '$2')]),
-    );
-  } catch {
-    return {};
-  }
-}
-
-const localEnv = loadEnvFile();
+const envFile = join(__dirname, '.env');
 const nodeInterpreter = process.env.WINNOW_NODE_INTERPRETER
-  || localEnv.WINNOW_NODE_INTERPRETER
-  || 'node';
+  || (existsSync(envFile) && parseEnv(readFileSync(envFile, 'utf8')).WINNOW_NODE_INTERPRETER)
+  || process.execPath;
 
 module.exports = {
   apps: [
     {
       name: 'winnow-watch',
-      script: 'src/cli.js',
+      script: 'bin/pm2-launch.cjs',
       args: 'daemon',
       cwd: __dirname,
       interpreter: nodeInterpreter,
-      node_args: '--experimental-vm-modules',
-      env: {
-        ...localEnv,
-        NODE_ENV: 'production',
-      },
+      // PM2 filters by substring. The empty substring matches every inherited
+      // name, then PM2 applies only the explicit environment below.
+      filter_env: [''],
+      env: daemonEnvironment(process.env, nodeInterpreter),
       // Restart policy
       max_restarts: 10,
       min_uptime: '10s',
