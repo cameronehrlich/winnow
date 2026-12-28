@@ -11,6 +11,11 @@ or a display name. Multiple aliases in the same recipient tier require explicit
 resolution in Gmail rather than guessing. The primary mailbox remains the
 fallback when no owned recipient identity is visible.
 
+For a recognized receiving-only alias, replies and reply drafts require a
+verified sending identity. A forward starts a new message and may use the
+account address if Gmail explicitly lists it as primary. Review From before
+confirming. This exception never applies to sending an existing saved draft.
+
 The resolved From address is part of the confirmation digest and shown in the
 confirmation screen. Confirmation rechecks the message and Gmail settings;
 revoked or changed identities require a new proposal. The adapter passes an
@@ -22,9 +27,7 @@ that were not included in the approved draft.
 
 `receiving_aliases` lists additional incoming identities (including aliases not
 yet configured for sending). It does not create routing or grant send authority.
-If such an alias was addressed but is not a verified Gmail send-as identity,
-Winnow reports that setup is required instead of silently substituting the
-primary mailbox. Gmail's native routing and verified send-as settings remain
+Gmail's native routing and verified send-as settings remain
 the sources of truth for delivery and sending permissions.
 
 Account-specific customer-support rules should be added to the new shared

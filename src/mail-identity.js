@@ -8,14 +8,18 @@ export function headerAddresses(value) {
   });
 }
 
-function identityError(code, message) {
-  return Object.assign(new Error(message), { code, status: 409 });
+export class MailIdentityError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+    this.status = 409;
+  }
 }
 
-export function resolveMailIdentity(account, message, sendAs, config = {}) {
+export function resolveMailIdentity(account, message, sendAs, config = {}, { forward = false } = {}) {
   const primary = account.toLowerCase();
   if (!Array.isArray(sendAs) || !sendAs.some(alias => alias.isPrimary || alias.verificationStatus === 'accepted')) {
-    throw identityError('sender_unavailable', 'Gmail sending addresses could not be verified. Please try again.');
+    throw new MailIdentityError('sender_unavailable', 'Gmail sending addresses could not be verified. Please try again.');
   }
   const verified = new Set(sendAs.filter(alias => alias.isPrimary || alias.verificationStatus === 'accepted')
     .map(alias => String(alias.sendAsEmail).toLowerCase()));
@@ -35,12 +39,18 @@ export function resolveMailIdentity(account, message, sendAs, config = {}) {
     let matches = [...new Set(headerAddresses(group).filter(address => owned.has(address)))];
     // A routing mailbox in the same header should not obscure the brand alias.
     if (matches.some(address => address !== primary)) matches = matches.filter(address => address !== primary);
-    if (matches.length > 1) throw identityError('sender_ambiguous', 'This email was addressed to multiple sending identities. Choose a single From address in Gmail.');
+    if (matches.length > 1) throw new MailIdentityError('sender_ambiguous', 'This email was addressed to multiple sending identities. Choose a single From address in Gmail.');
     if (matches.length) { [from] = matches; break; }
   }
   from ||= primary;
   if (!verified.has(from)) {
-    throw identityError('sender_not_verified', `Set up ${from} as a verified Gmail sending address before replying. Winnow will not substitute another address.`);
+    // Forwarding starts a new outbound message. Its confirmation screen
+    // explicitly shows From. Replies must retain the addressed brand identity.
+    if (forward && sendAs.some(alias => alias.isPrimary === true && String(alias.sendAsEmail).toLowerCase() === primary)) {
+      from = primary;
+    } else {
+      throw new MailIdentityError('sender_not_verified', `Set up ${from} as a verified Gmail sending address before sending this message.`);
+    }
   }
   return { from, ownedAddresses: [...owned] };
 }

@@ -29,6 +29,18 @@ A personal, native SwiftUI client for Winnow. V1 keeps the useful, dynamic parts
 
 There are no third-party app dependencies.
 
+## Behavior to preserve
+
+- Keep the selected mailbox, account and list position when leaving detail.
+  Show the focused message first. Load the complete conversation, including
+  sent replies, when the reader requests the thread.
+- Keep email-scoped Ask conversations separate from global Ask. A chat draft
+  becomes a Gmail draft only after Save Draft. Use the latest Gmail revision
+  and preserve the reviewed [sender](../docs/shared-mailboxes.md) and attachments.
+- Check Inbox badges against unread threads and Archived counts against unseen
+  items. Test alert delivery, notification cleanup and foreground refresh
+  independently. Provider acceptance alone cannot confirm device delivery.
+
 ## Requirements
 
 - Xcode 26 or newer
