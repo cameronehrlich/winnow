@@ -89,6 +89,7 @@ beforeEach(async () => {
 accounts:
   - email: me@example.com
     channel: CTEST
+    receiving_aliases: [incoming@brand.example]
   - email: other@example.com
     channel: COTHER
 api:
@@ -204,6 +205,7 @@ describe('assistant API', () => {
   });
 
   it('prepares quick forwards without the model, requires confirmation, and replays sends once', async () => {
+    calls.messageTo = 'incoming@brand.example';
     const created = await createConversation({ scope: 'email', emailItemId: item.id });
     const path = `/v1/assistant/conversations/${created.conversation.id}/forward-proposal`;
     const input = { to: ['receipts@example.com'], note: '', idempotencyKey: 'quick-forward' };
@@ -212,6 +214,7 @@ describe('assistant API', () => {
     const envelope = await preparedResponse.json();
     const proposal = envelope.messages.at(-1).proposal;
     assert.equal(proposal.tool, 'mail.send_forward');
+    assert.equal(proposal.arguments.from, 'me@example.com');
     assert.deepEqual(proposal.arguments.draft.to, input.to);
     assert.equal(proposal.arguments.draft.skipAttachments, false);
     assert.equal(calls.model, 0);
@@ -225,6 +228,21 @@ describe('assistant API', () => {
     assert.equal(confirmed.status, 200);
     await post(confirmPath, { confirmationDigest: proposal.confirmationDigest });
     assert.equal(calls.forward, 1);
+  });
+
+  it('requires a new forward approval if the verified From changes after review', async () => {
+    calls.messageTo = 'incoming@brand.example';
+    const created = await createConversation({ scope: 'email', emailItemId: item.id });
+    const prepared = await post(`/v1/assistant/conversations/${created.conversation.id}/forward-proposal`, {
+      to: ['recipient@example.com'], note: 'FYI', idempotencyKey: 'forward-sender-change',
+    });
+    const proposal = (await prepared.json()).messages.at(-1).proposal;
+    assert.equal(proposal.arguments.from, 'me@example.com');
+    calls.sendAs = [{ sendAsEmail: 'me@example.com', isPrimary: true },
+      { sendAsEmail: calls.messageTo, verificationStatus: 'accepted' }];
+    const result = await post(`/v1/assistant/proposals/${proposal.id}/confirm`, { confirmationDigest: proposal.confirmationDigest });
+    assert.match((await result.json()).messages.at(-1).text, /sending address changed/i);
+    assert.equal(calls.forward || 0, 0);
   });
 
   it('rejects malformed recipients in the quick Forward editor without creating a proposal', async () => {

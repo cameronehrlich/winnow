@@ -27,6 +27,10 @@ export class GmailAdapter {
     throw new Error('Not implemented');
   }
 
+  async modifyMessageLabels(account, messageId, { add, remove }) {
+    throw new Error('Not implemented');
+  }
+
   async getMessage(account, messageId) {
     throw new Error('Not implemented');
   }

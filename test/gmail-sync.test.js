@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { scan } from '../src/scan.js';
 import { fullSyncGmailInbox, reconcileTrackedInbox, syncGmailMailbox, synchronizeGmailMailbox } from '../src/gmail-sync.js';
 import {
   closeStoreForTests,
@@ -23,6 +24,7 @@ let tempDir;
 beforeEach(() => {
   process.env.WINNOW_SKIP_LEGACY_IMPORT = '1';
   tempDir = mkdtempSync(join(tmpdir(), 'winnow-gmail-sync-'));
+  process.env.WINNOW_STATE_PATH = join(tempDir, 'state.json');
   configureDatabaseForTests(join(tempDir, 'winnow.db'));
 });
 
@@ -30,6 +32,7 @@ afterEach(() => {
   closeStoreForTests();
   rmSync(tempDir, { recursive: true, force: true });
   delete process.env.WINNOW_SKIP_LEGACY_IMPORT;
+  delete process.env.WINNOW_STATE_PATH;
 });
 
 function fullMessage({ id, labels, historyId = '99', internalDate = '1720000000000' }) {
@@ -41,6 +44,168 @@ function fullMessage({ id, labels, historyId = '99', internalDate = '17200000000
 }
 
 describe('durable Gmail synchronization', () => {
+  it('keeps a late List-ID rule ahead of a sender archive rule during history triage', async () => {
+    const account = 'me@example.com';
+    setGmailHistoryCursor(account, '10');
+    setGmailFullSyncAt(account);
+    const calls = [];
+    const adapter = {
+      ensureLabel: async () => true,
+      getHistory: async () => ({ historyId: '11', messages: ['m'] }),
+      getMessage: async (_, id) => {
+        calls.push(id);
+        const { headers, ...raw } = fullMessage({ id, labels: ['INBOX', 'UNREAD'] });
+        raw.message.payload = { headers: [
+          { name: 'From', value: headers.from },
+          ...Array.from({ length: 99 }, (_, i) => ({ name: `X-Trace-${i}`, value: 'test' })),
+          { name: 'List-ID', value: '<important.example.com>' },
+        ] };
+        return raw;
+      },
+      modifyMessageLabels: async () => assert.fail('Keep rule must prevent archiving'),
+    };
+    await syncGmailMailbox(account, {
+      adapter,
+      scanFn: (user, opts) => scan(user, { ...opts, runHooks: false, sendPush: false, postToFeed: false,
+        listAssistantRulesFn: () => [
+          { id: 'keep-list', account, effect: 'keep', matcherKind: 'list_id', matcherValue: 'important.example.com' },
+          { id: 'archive-sender', account, effect: 'archive', matcherKind: 'sender', matcherValue: 'sender@example.com' },
+        ],
+        classifyEmailFn: async () => assert.fail('Exact rules must bypass classification'),
+      }),
+    });
+    assert.deepEqual(calls, ['m']);
+    const item = findEmailItemByGmail({ account, messageId: 'm' });
+    assert.equal(item.mailboxState, 'inbox');
+    assert.equal(item.handlingDecision.appliedRule.id, 'keep-list');
+  });
+
+  for (const location of ['top-level', 'nested']) {
+    it(`retains a ${location} gog unsubscribe URL from one history read`, async () => {
+      const account = 'me@example.com';
+      setGmailHistoryCursor(account, '10');
+      setGmailFullSyncAt(account);
+      const url = 'https://example.com/leave';
+      const calls = [];
+      const adapter = {
+        ensureLabel: async () => true,
+        getHistory: async () => ({ historyId: '11', messages: ['m'] }),
+        getMessage: async (_, id) => {
+          calls.push(id);
+          const raw = fullMessage({ id, labels: ['INBOX', 'UNREAD'] });
+          const source = location === 'nested' ? raw.message : raw;
+          source.unsubscribe = url;
+          return raw;
+        },
+      };
+      await syncGmailMailbox(account, {
+        adapter,
+        scanFn: (user, opts) => {
+          assert.equal(Object.hasOwn(opts.messages[0], 'unsubscribe'), false);
+          assert.equal(Object.hasOwn(opts.messages[0], 'message'), false);
+          return scan(user, { ...opts, runHooks: false, sendPush: false, postToFeed: false,
+            classifyEmailFn: async () => ({ archive: false }) });
+        },
+      });
+      assert.deepEqual(calls, ['m']);
+      assert.equal(findEmailItemByGmail({ account, messageId: 'm' }).unsubscribeLink, url);
+    });
+  }
+
+  it('shares a single exact message and one labelled snapshot across history, scan and reconciliation', async () => {
+    const account = 'me@example.com';
+    setGmailHistoryCursor(account, '10');
+    setGmailFullSyncAt(account);
+    const calls = [];
+    const labels = ['INBOX','UNREAD'];
+    const adapter = {
+      ensureLabel: async () => true,
+      getHistory: async () => ({ historyId: '11', messages: ['m'] }),
+      getMessage: async () => {
+        calls.push('get');
+        return { ...fullMessage({ id: 'm', labels }),
+          htmlBody: '<a href="https://example.com/leave">Unsubscribe</a>' };
+      },
+      searchAllMailbox: async (_, query) => {
+        calls.push(query);
+        return { complete: true, messages: [{ id: 'm', labelIds: labels }] };
+      },
+    };
+    const result = await synchronizeGmailMailbox(account, {
+      adapter, scanQuery: 'in:inbox is:unread newer_than:1d',
+      scanFn: (user, opts) => scan(user, { ...opts, runHooks: false, sendPush: false, postToFeed: false,
+        classifyEmailFn: async message => {
+          assert.match(message.body, /Body is fetched/);
+          return { archive: false };
+        },
+      }),
+    });
+    assert.equal(result.classified, 1);
+    assert.deepEqual(calls, ['get', 'in:inbox']);
+    assert.equal(findEmailItemByGmail({ account, messageId: 'm' }).unsubscribeLink, 'https://example.com/leave');
+  });
+
+  it('archives only the classified message when an unread sibling crosses the batch boundary', async () => {
+    const account = 'me@example.com';
+    setGmailHistoryCursor(account, '10');
+    setGmailFullSyncAt(account);
+    const ids = Array.from({ length: 11 }, (_, i) => 'm' + i);
+    const thread = id => id === 'm10' ? 't-m0' : 't-' + id;
+    const archived = new Set();
+    const adapter = {
+      ensureLabel: async () => true,
+      getHistory: async () => ({ historyId: '11', messages: ids }),
+      getMessage: async (_, id) => {
+        const data = fullMessage({ id, labels: archived.has(id) ? [] : ['INBOX', 'UNREAD'] });
+        data.message.threadId = thread(id);
+        return data;
+      },
+      modifyLabels: async (_, threadId) => {
+        for (const id of ids) if (thread(id) === threadId) archived.add(id);
+      },
+      modifyMessageLabels: async (_, id) => { archived.add(id); },
+    };
+    const result = await syncGmailMailbox(account, {
+      adapter,
+      scanFn: (user, opts) => scan(user, { ...opts, runHooks: false, sendPush: false, postToFeed: false,
+        classifyEmailFn: async msg => ({ archive: msg.id === 'm0' }) }),
+    });
+    assert.equal(result.classified, 11);
+    assert.deepEqual([...archived], ['m0']);
+    const sibling = findEmailItemByGmail({ account, messageId: 'm10' });
+    assert.equal(sibling.mailboxState, 'inbox');
+    assert.equal(sibling.readState, 'unread');
+    assert.equal(getGmailHistoryCursor(account), '11');
+  });
+
+  it('keeps the cursor on partial failure, processes later messages, and does not retry an archive in the same tick', async () => {
+    const account = 'me@example.com';
+    setGmailHistoryCursor(account, '10');
+    setGmailFullSyncAt(account);
+    const writes = [];
+    const adapter = {
+      ensureLabel: async () => true,
+      getHistory: async () => ({ historyId: '11', messages: ['broken', 'a', 'b'] }),
+      getMessage: async (_, id) => {
+        if (id === 'broken') throw new Error('temporary read failure');
+        return fullMessage({ id, labels: ['INBOX', 'UNREAD'] });
+      },
+      modifyMessageLabels: async (_, id) => {
+        writes.push(id);
+        if (id === 'a') throw new Error('temporary write failure');
+      },
+      searchAllMailbox: async () => ({ complete: true, messages: [{ id: 'a', labelIds: ['INBOX', 'UNREAD'] }] }),
+    };
+    await assert.rejects(synchronizeGmailMailbox(account, {
+      adapter, scanQuery: 'in:inbox is:unread newer_than:1d',
+      scanFn: (user, opts) => scan(user, { ...opts, runHooks: false, sendPush: false, postToFeed: false,
+        classifyEmailFn: async () => ({ archive: true }) }),
+    }));
+    assert.deepEqual(writes, ['a', 'b']);
+    assert.equal(findEmailItemByGmail({ account, messageId: 'b' }).mailboxState, 'archived');
+    assert.equal(getGmailHistoryCursor(account), '10');
+  });
+
   it('imports read inbox mail conservatively and classifies missed unread mail', async () => {
     const classified = [];
     const adapter = {

@@ -710,7 +710,7 @@ export async function prepareAssistantTool({ name, rawArguments, conversation, l
       dependencies.getMessage(args.account, args.messageId), dependencies.listSendAs(args.account),
     ]);
     const message = normalizeGogMessage(rawMessage);
-    const identity = resolveMailIdentity(args.account, message, sendAs, getAccountConfig(args.account));
+    const identity = resolveMailIdentity(args.account, message, sendAs, getAccountConfig(args.account), { forward: name === 'mail.send_forward' });
     const draft = { ...args.draft };
     if (name === 'mail.send_reply') {
       const own = new Set(identity.ownedAddresses);
@@ -839,7 +839,7 @@ export async function executeAssistantProposal(proposal, conversation, dependenc
       dependencies.getMessage(args.account, args.messageId), dependencies.listSendAs(args.account),
     ]);
     const message = normalizeGogMessage(rawMessage);
-    const identity = resolveMailIdentity(args.account, message, sendAs, getAccountConfig(args.account));
+    const identity = resolveMailIdentity(args.account, message, sendAs, getAccountConfig(args.account), { forward: proposal.tool === 'mail.send_forward' });
     if (identity.from !== proposal.arguments.from) {
       throw new AssistantToolError('sender_changed', 'The sending address changed. Please review a new proposal before sending.', 409);
     }

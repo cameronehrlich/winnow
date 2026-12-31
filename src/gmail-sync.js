@@ -2,6 +2,7 @@ import { GogAdapter, normalizeGogMessage } from './adapters/gog.js';
 import { emailBodyCache } from './email-body-cache.js';
 import { getAccountConfig } from './config.js';
 import { scan } from './scan.js';
+import { discoverUnsubscribeMethods } from './unsubscribe-discovery.js';
 import { syncSlackDeliveryForItem } from './reconcile.js';
 import { backfillRecentSentMetadata, indexGmailMessageMetadata } from './gmail-metadata.js';
 import {
@@ -24,6 +25,12 @@ function labelsFor(message) {
   return Array.isArray(message?.labelIds) ? message.labelIds : [];
 }
 
+function hasInboxLabels(message) {
+  // normalizeGogMessage caps labels at 100. Never infer read from truncation.
+  const labels = labelsFor(message);
+  return labels.includes('INBOX') && labels.length < 100;
+}
+
 function mailboxStateFor(message) {
   return labelsFor(message).includes('INBOX') ? 'inbox' : 'archived';
 }
@@ -32,11 +39,43 @@ function readStateFor(message) {
   return labelsFor(message).includes('UNREAD') ? 'unread' : 'read';
 }
 
-function normalizeFetchedMessage(value, expectedId) {
-  const message = normalizeGogMessage(value);
+// Hydrated scans reuse this one read. Keep the fields needed by exact rules
+// and unsubscribe discovery ahead of the general 100-header limit.
+const TRIAGE_HEADERS = new Set(['from', 'subject', 'list-id', 'list-unsubscribe', 'list-unsubscribe-post']);
+
+function triageHeaders(raw, normalized) {
+  const priority = {};
+  function keep(name, value) {
+    if (typeof name !== 'string' || typeof value !== 'string') return;
+    const key = name.toLowerCase();
+    if (TRIAGE_HEADERS.has(key)) priority[key] = value.slice(0, 10_000);
+  }
+  for (const fields of [raw.message?.payload?.headers, raw.message?.headers, raw.payload?.headers, raw.headers]) {
+    if (Array.isArray(fields)) {
+      for (const field of fields) keep(field?.name, field?.value);
+    } else if (fields && typeof fields === 'object') {
+      for (const [name, value] of Object.entries(fields)) keep(name, value);
+    }
+  }
+
+  // gog can return the header-derived URL separately. Keep only a validated
+  // method in the private headers, never the raw response in the body cache.
+  if (raw.unsubscribe || raw.message?.unsubscribe) {
+    const { preferred } = discoverUnsubscribeMethods({
+      headers: priority, unsubscribe: raw.unsubscribe, message: { unsubscribe: raw.message?.unsubscribe },
+    });
+    if (preferred && preferred.url.length <= 4096) priority['list-unsubscribe'] = `<${preferred.url}>`;
+  }
+  const rest = Object.entries(normalized).filter(([name]) => !Object.hasOwn(priority, name));
+  return Object.fromEntries([...Object.entries(priority), ...rest].slice(0, 100));
+}
+
+function normalizeFetchedMessage(value, expectedId, includeHtml = false) {
+  const message = normalizeGogMessage(value, { includeHtml });
   if (!message.id || message.id !== String(expectedId)) {
     throw new Error('Gmail returned an incomplete or mismatched message');
   }
+  if (includeHtml) message.headers = triageHeaders(value, message.headers);
   return message;
 }
 
@@ -120,10 +159,49 @@ async function applyExistingState(item, message, { source, syncSlackFn }) {
   return updated;
 }
 
-async function currentHistoryId(account, adapter) {
+async function currentHistoryHead(account, adapter) {
   const latest = (await adapter.searchMailbox(account, 'in:anywhere', 1)).messages[0];
-  if (!latest?.id) return '';
-  return historyIdFrom(await adapter.getMessage(account, latest.id));
+  if (!latest?.id) return null;
+  return normalizeFetchedMessage(await adapter.getMessage(account, latest.id), latest.id, true);
+}
+
+// Process successes even if one Gmail read or archive fails. Only commit the
+// cursor after all work succeeds; retries find the successes in the store.
+async function visitMessages(messages, visit, errors) {
+  for (const message of messages) {
+    try { await visit(message); }
+    catch (error) { errors.push(error); }
+  }
+}
+
+function checkFailures(errors) {
+  if (errors.length === 1) throw errors[0];
+  if (errors.length) throw new AggregateError(errors, 'Some Gmail messages could not be processed');
+}
+
+// Bound the number of decoded HTML bodies retained during large catch-ups.
+function triageBatch(account, adapter, scanFn, errors) {
+  const pending = [];
+  let classified = 0;
+  async function flush() {
+    if (!pending.length) return;
+    const messages = pending.splice(0);
+    try {
+      await scanFn(account, { adapter, messages, hydrated: true, searchQuery: 'in:inbox is:unread' });
+      classified += messages.length;
+    } catch (error) { errors.push(error); }
+  }
+  return {
+    async add(message) {
+      pending.push(message);
+      if (pending.length >= 10) await flush();
+    },
+    async finish() {
+      await flush();
+      checkFailures(errors);
+      return classified;
+    },
+  };
 }
 
 function collectHistoryChanges(data) {
@@ -170,21 +248,23 @@ export async function fullSyncGmailInbox(account, {
   adapter = new GogAdapter(),
   scanFn = scan,
   syncSlackFn = syncSlackDeliveryForItem,
+  changes: changed = [],
 } = {}) {
   // Capture the cursor before listing. Replaying a change that also appears in
   // the snapshot is harmless; capturing it afterward could skip mail arriving
   // while the full sync is in progress.
-  const historyId = await currentHistoryId(account, adapter);
+  const head = await currentHistoryHead(account, adapter);
+  const historyId = historyIdFrom(head);
   const snapshot = await adapter.searchAllMailbox(account, 'in:inbox', FULL_SYNC_LIMIT);
   if (!snapshot.complete) throw new Error(`Gmail inbox snapshot was incomplete for ${account}`);
 
   const remoteIds = new Set(snapshot.messages.map(message => message.id));
-  const changed = [];
   let imported = 0;
-  const unreadToClassify = [];
+  const errors = [];
+  const triage = triageBatch(account, adapter, scanFn, errors);
 
-  for (const item of listTrackedInboxEmailItems({ account, limit: 1000 })) {
-    if (remoteIds.has(item.messageId)) continue;
+  await visitMessages(listTrackedInboxEmailItems({ account, limit: 1000 }), async item => {
+    if (remoteIds.has(item.messageId)) return;
     let current;
     try {
       current = normalizeFetchedMessage(await adapter.getMessage(account, item.messageId), item.messageId);
@@ -197,36 +277,37 @@ export async function fullSyncGmailInbox(account, {
       source: 'gmail_full_sync', syncSlackFn,
     });
     if (updated) changed.push(updated);
-  }
+  }, errors);
 
-  for (const summary of snapshot.messages) {
-    indexGmailMessageMetadata(account, summary);
+  await visitMessages(snapshot.messages, async summary => {
     const existing = findEmailItemByGmail({ account, messageId: summary.id, threadId: summary.threadId });
+    // A labelled inbox search already establishes both Inbox and unread
+    // membership. Do not re-download every previously tracked message daily.
+    let full;
+    if (existing && hasInboxLabels(summary)) full = summary;
+    else if (head?.id === summary.id && hasInboxLabels(summary)) {
+      // Trust the newer snapshot for mutable labels, reuse immutable content.
+      full = { ...head, labelIds: summary.labelIds };
+    } else {
+      full = normalizeFetchedMessage(await adapter.getMessage(account, summary.id), summary.id, !existing);
+    }
+    indexGmailMessageMetadata(account, full);
     if (existing) {
-      const current = normalizeFetchedMessage(await adapter.getMessage(account, summary.id), summary.id);
-      const updated = await applyExistingState(existing, current, {
+      const updated = await applyExistingState(existing, full, {
         source: 'gmail_full_sync', syncSlackFn,
       });
       if (updated) changed.push(updated);
-      continue;
+      return;
     }
 
-    const full = normalizeFetchedMessage(await adapter.getMessage(account, summary.id), summary.id);
-    indexGmailMessageMetadata(account, full);
-    if (readStateFor(full) === 'unread') unreadToClassify.push(full);
+    if (mailboxStateFor(full) !== 'inbox') return;
+    if (readStateFor(full) === 'unread') await triage.add(full);
     else {
       importInboxMessage(account, full);
       imported++;
     }
-  }
-
-  if (unreadToClassify.length) {
-    await scanFn(account, {
-      adapter,
-      messages: unreadToClassify,
-      searchQuery: 'in:inbox is:unread',
-    });
-  }
+  }, errors);
+  const classified = await triage.finish();
 
   const sent = await backfillRecentSentMetadata({
     account,
@@ -241,7 +322,7 @@ export async function fullSyncGmailInbox(account, {
     mode: 'full',
     checked: snapshot.messages.length,
     imported,
-    classified: unreadToClassify.length,
+    classified,
     changed: changed.length,
     changes: changed,
     sentIndexed: sent.searched,
@@ -253,36 +334,36 @@ export async function syncGmailMailbox(account, {
   adapter = new GogAdapter(),
   scanFn = scan,
   syncSlackFn = syncSlackDeliveryForItem,
+  changes: changed = [],
 } = {}) {
   if (getAccountConfig(account).read_only) throw new Error('This retired mailbox is read-only; sync the replacement mailbox instead.');
   const cursor = getGmailHistoryCursor(account);
   const lastFullSyncAt = new Date(getGmailFullSyncAt(account)).getTime();
   const fullSyncIsStale = !Number.isFinite(lastFullSyncAt)
     || (Date.now() - lastFullSyncAt) >= FULL_SYNC_INTERVAL_MS;
-  if (!cursor || fullSyncIsStale) {
-    return fullSyncGmailInbox(account, { adapter, scanFn, syncSlackFn });
-  }
+  const fullSync = () => fullSyncGmailInbox(account, { adapter, scanFn, syncSlackFn, changes: changed });
+  if (!cursor || fullSyncIsStale) return fullSync();
 
   let history;
   try {
     history = await adapter.getHistory(account, cursor, FULL_SYNC_LIMIT);
   } catch (error) {
     if (!isExpiredHistoryError(error)) throw error;
-    return fullSyncGmailInbox(account, { adapter, scanFn, syncSlackFn });
+    return fullSync();
   }
 
   // getHistory requests every page. A residual token means gog stopped at the
   // safety limit, so a current inbox snapshot is safer than skipping unseen
   // changes by accepting the response's final history ID.
   if (nextPageTokenFrom(history)) {
-    return fullSyncGmailInbox(account, { adapter, scanFn, syncSlackFn });
+    return fullSync();
   }
 
-  const changed = [];
   let imported = 0;
-  const unreadToClassify = [];
+  const errors = [];
+  const triage = triageBatch(account, adapter, scanFn, errors);
   const historyChanges = collectHistoryChanges(history);
-  for (const change of historyChanges) {
+  await visitMessages(historyChanges, async change => {
     const existing = findEmailItemByGmail({ account, messageId: change.id });
     if (change.deleted) {
       if (adapter instanceof GogAdapter) await emailBodyCache.markMissing(account, change.id);
@@ -295,11 +376,11 @@ export async function syncGmailMailbox(account, {
         });
         if (updated) changed.push(updated);
       }
-      continue;
+      return;
     }
     let full;
     try {
-      full = normalizeFetchedMessage(await adapter.getMessage(account, change.id), change.id);
+      full = normalizeFetchedMessage(await adapter.getMessage(account, change.id), change.id, !existing);
     } catch (error) {
       if (isMissingMessageError(error)) {
         if (adapter instanceof GogAdapter) await emailBodyCache.markMissing(account, change.id);
@@ -312,7 +393,7 @@ export async function syncGmailMailbox(account, {
           });
           if (updated) changed.push(updated);
         }
-        continue;
+        return;
       }
       throw error;
     }
@@ -326,7 +407,7 @@ export async function syncGmailMailbox(account, {
         });
         if (updated) changed.push(updated);
       } else if (readStateFor(full) === 'unread') {
-        unreadToClassify.push(full);
+        await triage.add(full);
       } else {
         importInboxMessage(account, full);
         imported++;
@@ -337,15 +418,8 @@ export async function syncGmailMailbox(account, {
       });
       if (updated) changed.push(updated);
     }
-  }
-
-  if (unreadToClassify.length) {
-    await scanFn(account, {
-      adapter,
-      messages: unreadToClassify,
-      searchQuery: 'in:inbox is:unread',
-    });
-  }
+  }, errors);
+  const classified = await triage.finish();
 
   const nextHistoryId = historyIdFrom(history) || cursor;
   setGmailHistoryCursor(account, nextHistoryId);
@@ -353,7 +427,7 @@ export async function syncGmailMailbox(account, {
     mode: 'history',
     checked: historyChanges.length,
     imported,
-    classified: unreadToClassify.length,
+    classified,
     changed: changed.length,
     changes: changed,
     historyId: nextHistoryId,
@@ -365,18 +439,21 @@ export async function syncGmailMailbox(account, {
 // A partial snapshot must never be treated as evidence that mail was archived.
 export async function reconcileTrackedInbox(account, {
   adapter = new GogAdapter(), syncSlackFn = syncSlackDeliveryForItem,
+  changes: changed = [],
 } = {}) {
-  const [inbox, unread] = await Promise.all([
-    adapter.searchAllMailbox(account, 'in:inbox', FULL_SYNC_LIMIT),
-    adapter.searchAllMailbox(account, 'in:inbox is:unread', FULL_SYNC_LIMIT),
-  ]);
-  if (!inbox.complete || !unread.complete) {
-    throw new Error('Gmail label snapshot incomplete');
-  }
+  const inbox = await adapter.searchAllMailbox(account, 'in:inbox', FULL_SYNC_LIMIT);
+  if (!inbox.complete) throw new Error('Gmail label snapshot incomplete');
+  // gog includes system labels in message search. Older adapters may omit
+  // them; keep an explicit unread query in that case, never assume "read".
+  const labelled = inbox.messages.every(hasInboxLabels);
+  const unread = labelled
+    ? { complete: true, messages: inbox.messages.filter(m => labelsFor(m).includes('UNREAD')) }
+    : await adapter.searchAllMailbox(account, 'in:inbox is:unread', FULL_SYNC_LIMIT);
+  if (!unread.complete) throw new Error('Gmail label snapshot incomplete');
   const inboxIds = new Set(inbox.messages.map(message => message.id));
   const unreadIds = new Set(unread.messages.map(message => message.id));
-  const changed = [];
-  for (const item of listTrackedInboxEmailItems({ account, limit: 1000 })) {
+  const errors = [];
+  await visitMessages(listTrackedInboxEmailItems({ account, limit: 1000 }), async item => {
     let current;
     if (inboxIds.has(item.messageId)) {
       current = { labelIds: unreadIds.has(item.messageId) ? ['INBOX', 'UNREAD'] : ['INBOX'] };
@@ -393,17 +470,40 @@ export async function reconcileTrackedInbox(account, {
       source: 'gmail_snapshot', syncSlackFn,
     });
     if (updated) changed.push(updated);
-  }
-  return { checked: inboxIds.size, changed: changed.length, changes: changed };
+  }, errors);
+  checkFailures(errors);
+  return { checked: inboxIds.size, changed: changed.length, changes: changed, unread: unread.messages };
 }
 
 export async function synchronizeGmailMailbox(account, options = {}) {
-  const history = await syncGmailMailbox(account, options);
-  const snapshot = await reconcileTrackedInbox(account, options);
+  if (getAccountConfig(account).read_only) throw new Error('This retired mailbox is read-only; sync the replacement mailbox instead.');
+  const { scanQuery, scanFn = scan, adapter = new GogAdapter(), changes = [] } = options;
+  let history, snapshot;
+  const attempted = new Set();
+  const errors = [];
+  try {
+    history = await syncGmailMailbox(account, {
+      ...options, adapter, changes,
+      scanFn: (mailbox, batch) => {
+        for (const message of batch.messages) attempted.add(message.id);
+        return scanFn(mailbox, batch);
+      },
+    });
+  } catch (error) { errors.push(error); }
+  // A broken history cursor or failed message must not disable snapshot
+  // reconciliation or the configured unread safety net for this account.
+  try {
+    snapshot = await reconcileTrackedInbox(account, { ...options, adapter, changes });
+  } catch (error) { errors.push(error); }
+  const results = scanQuery ? await scanFn(account, {
+    adapter, searchQuery: scanQuery, unreadSnapshot: snapshot?.unread, excludeIds: attempted,
+  }) : [];
+  checkFailures(errors);
   return {
     ...history,
     checked: history.checked + snapshot.checked,
-    changed: history.changed + snapshot.changed,
-    changes: [...history.changes, ...snapshot.changes],
+    classified: history.classified + results.length,
+    changed: changes.length,
+    changes,
   };
 }

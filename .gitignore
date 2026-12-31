@@ -1,5 +1,6 @@
 node_modules/
 data/
+logs/
 config/config.yaml
 config/rules-*.yaml
 !config/rules-example-*.yaml

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { scan } from '../src/scan.js';
 import { normalizeMessageContent } from '../src/message-content.js';
-import { claimProcessing, loadState } from '../src/state.js';
+import { claimProcessing, loadState, updateState } from '../src/state.js';
 import { closeStoreForTests, configureDatabaseForTests, listEvents, listEmailItems } from '../src/store.js';
 
 let tempDir;
@@ -18,7 +18,7 @@ function makeAdapter(messages = []) {
       const msg = messages.find(entry => (entry.id || entry.threadId) === id || entry.threadId === id);
       return msg ? { ...msg, headers: msg.headers || {} } : null;
     },
-    modifyLabels: async () => {},
+    modifyMessageLabels: async () => {},
   };
 }
 
@@ -37,6 +37,90 @@ afterEach(() => {
 });
 
 describe('scan execution controls', () => {
+  it('rejects a missing message ID before claiming or fetching a thread', async () => {
+    const adapter = makeAdapter([{ threadId: 'thread' }]);
+    let reads = 0;
+    adapter.getMessage = async (_, id) => { reads++; return { id }; };
+    await assert.rejects(scan('me@example.com', {
+      adapter, sendPush: false, runHooks: false, postToFeed: false,
+      classifyEmailFn: async () => ({ archive: false }),
+    }), /1 message/);
+    assert.equal(reads, 0);
+    assert.deepEqual(loadState().processingIds, {});
+    assert.deepEqual(loadState().processedIds, []);
+  });
+
+  it('does not repeat an exact Gmail read just because no unsubscribe link exists', async () => {
+    const adapter = makeAdapter([{ id: 'm', threadId: 't', subject: 'Hello' }]);
+    let reads = 0;
+    adapter.getMessage = async () => { reads++; return { id: 'm', body: 'Hello' }; };
+    await scan('me@example.com', { adapter, dryRun: true,
+      classifyEmailFn: async () => ({ archive: false }) });
+    assert.equal(reads, 1);
+  });
+
+  it('never classifies a snippet or another message when the exact read fails', async () => {
+    const msg = { id: 'expected', threadId: 'thread', snippet: 'Search result' };
+    const adapter = makeAdapter([msg]);
+    const reads = [null, { id: 'other' }, { ...msg, body: 'Verified body' }];
+    adapter.getMessage = async () => reads.shift();
+    const bodies = [];
+    const opts = { adapter, sendPush: false, runHooks: false, postToFeed: false,
+      classifyEmailFn: async m => { bodies.push(m.body); return { archive: false }; } };
+    for (let i = 0; i < 2; i++) {
+      await assert.rejects(scan('me@example.com', opts), /1 message/);
+      assert.deepEqual(loadState().processingIds, {});
+      assert.deepEqual(loadState().processedIds, []);
+    }
+    await scan('me@example.com', opts);
+    assert.deepEqual(bodies, ['Verified body']);
+    assert.deepEqual(loadState().processedIds, ['expected']);
+  });
+
+  it('skips handled unread snapshots but preserves custom searches and pending work beyond the first page', async () => {
+    const adapter = makeAdapter();
+    const known = Array.from({ length: 50 }, (_, i) => ({ id: 'known-' + i }));
+    const pending = { id: 'pending', threadId: 'thread', subject: 'Missed by history' };
+    adapter.getMessage = async () => pending;
+    updateState(s => {
+      s.processedIds = known.map(m => m.id);
+      s.scanResults = [{ processedAt: '2000-01-01T00:00:00.000Z' }];
+    });
+    const searches = [];
+    adapter.fetchUnread = async (_, query) => { searches.push(query); return []; };
+    adapter.searchAllMailbox = async (_, query) => {
+      searches.push(query);
+      return { messages: [...known, pending], complete: true };
+    };
+    const opts = { adapter, config: {}, sendPush: false, runHooks: false, postToFeed: false,
+      classifyEmailFn: async () => ({ archive: false }) };
+    await scan('me@example.com', { ...opts, unreadSnapshot: known });
+    assert.equal(loadState().scanResults.length, 0);
+    assert.deepEqual(searches, []);
+    await scan('me@example.com', { ...opts, unreadSnapshot: known, searchQuery: 'label:special' });
+    const result = await scan('me@example.com', { ...opts, unreadSnapshot: [...known, pending] });
+    assert.deepEqual(searches, ['label:special', 'in:inbox is:unread newer_than:1d']);
+    assert.deepEqual(result.map(m => m.messageId), ['pending']);
+  });
+
+  it('finishes later messages after a Gmail write fails and retries only the failure', async () => {
+    const adapter = makeAdapter(['a','b'].map(id => ({ id, threadId: id, subject: id })));
+    const writes = [];
+    adapter.modifyMessageLabels = async (_, id) => {
+      writes.push(id);
+      if (writes.length === 1) throw new Error('failed first archive');
+    };
+    const opts = { adapter, sendPush: false, runHooks: false, postToFeed: false,
+      classifyEmailFn: async () => ({ archive: true }) };
+    await assert.rejects(scan('me@example.com', opts), /1 message/);
+    assert.deepEqual(loadState().processedIds, ['b']);
+    assert.deepEqual(loadState().processingIds, {});
+    assert.equal(loadState().lastScanCountsByAccount['me@example.com'].failed, 1);
+    await scan('me@example.com', opts);
+    assert.deepEqual(writes, ['a','b','a']);
+    assert.equal(loadState().stats.totalProcessed, 2);
+  });
+
   it('stores a semantically labelled footer unsubscribe link when headers omit one', async () => {
     const messages = [{
       id: 'm-footer-unsubscribe',
@@ -366,8 +450,11 @@ On Mon, Jul 13, 2026 at 8:14 AM Account Team <accounts@example.com> wrote:
       id: 'm-ephemeral', threadId: 't-ephemeral', subject: 'Code 123456',
       from: 'Security <security@example.com>', snippet: 'Verification code 123456', headers: {},
     }];
+    const adapter = makeAdapter(messages);
+    const archived = [];
+    adapter.modifyMessageLabels = async (_, id) => { archived.push(id); };
     await scan('me@example.com', {
-      adapter: makeAdapter(messages),
+      adapter,
       config: { scan: { max_messages: 10 } },
       classifyEmailFn: async () => ({
         archive: false, confidence: 95, reason: 'Short-lived verification code',
@@ -381,6 +468,7 @@ On Mon, Jul 13, 2026 at 8:14 AM Account Team <accounts@example.com> wrote:
       postToFeed: false, sendPush: false, runHooks: false,
     });
 
+    assert.deepEqual(archived, ['m-ephemeral']);
     const item = listEmailItems({ limit: 1 }).items[0];
     assert.equal(item.handlingDecision.effect, 'archive');
     assert.equal(item.handlingDecision.basis, 'ephemeral');

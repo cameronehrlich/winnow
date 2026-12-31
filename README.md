@@ -192,12 +192,19 @@ Once running, every email shows up in your Slack channel with an emoji indicatin
 
 ### Mailbox synchronization
 
-Gmail remains authoritative for inbox/archive and read/unread labels. The daemon
-checks Gmail history and current Inbox/unread labels every 30 seconds
-(`daemon.sync_interval_seconds`), separately from new-message scans. Each
-account has one in-flight sync shared with the app. Daily full snapshots and
-expired-cursor recovery remain handled by the history sync;
-the daemon no longer polls hundreds of individual messages every five minutes.
+Gmail owns inbox, archive and read status. At the default 30-second
+interval, each account shares one history check and labelled snapshot
+between scheduled scans and foreground refreshes. If a refresh starts
+first, the scheduled scan waits for that account. Custom scan intervals
+use the same per-account queue. Other accounts can keep working.
+
+Before classifying a message, Winnow checks the exact Gmail message ID.
+An automatic archive marks only that message read and removes it from
+the inbox. Other replies in the thread keep their own labels and rules.
+A failed read or label change leaves the history cursor in place for retry.
+Completed changes still clear stale notifications. An incomplete snapshot
+cannot establish that a message has left the inbox. A full sync runs daily
+and when a history cursor expires.
 
 Authenticated `POST /v1/sync` checks all active accounts, joining existing work.
 It waits at most four seconds, then returns `state` (`current`, `syncing`, or
@@ -502,16 +509,18 @@ pm2 save
 pm2 startup  # auto-start on boot
 ```
 
-`ecosystem.config.cjs` loads `.env` automatically, so normal PM2 restarts pick up local credentials without hardcoded secrets in the tracked config. It runs `winnow daemon`, which starts scanning, Slack actions, the local API, and mailbox reconciliation using the configured daemon interval.
+The [launcher](bin/pm2-launch.cjs) starts the daemon with a small
+[allowlist](bin/daemon-environment.cjs) of operating system settings.
+Winnow reads its own local `.env`. Provide an authenticated `gog` on the
+launcher's search path. It checks the Node directory, then the owner's
+`~/.local/bin`, then system locations. Verify read access in that
+environment. Keep credentials out of the supervisor's saved settings.
 
-After updating `gogcli`, run:
-
-```bash
-./bin/winnow doctor
-./bin/winnow check
-pm2 restart ecosystem.config.cjs --only winnow-watch --update-env
-pm2 save
-```
+For an existing installation check the saved working directory, interpreter
+and script before restarting. Changing the launcher or moving the checkout
+requires replacing just the Winnow process definition. A plain restart
+reuses saved paths. Avoid importing a shell environment into PM2 and
+preserve unrelated services when updating saved startup settings.
 
 Scheduled Slack archive digests are retired. Use `winnow summary` or the local API for on-demand daily analytics.
 

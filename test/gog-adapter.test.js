@@ -17,6 +17,29 @@ function fakeAdapter(responses) {
 }
 
 describe('GogAdapter assistant primitives', () => {
+  it('targets one message for triage and keeps manual archive thread-scoped', async () => {
+    const { adapter, calls } = fakeAdapter([{}, {}]);
+    await adapter.modifyMessageLabels('me@example.com', 'm1', {
+      add: ['winnow/archived'], remove: ['INBOX', 'UNREAD'],
+    });
+    assert.deepEqual(calls[0].args, [
+      'gmail', 'batch', 'modify', '--account', 'me@example.com',
+      '--add', 'winnow/archived', '--remove', 'INBOX,UNREAD',
+      '--json', '--no-input', '--force', '--', 'm1',
+    ]);
+    await adapter.archive('me@example.com', 't1');
+    assert.deepEqual(calls[1].args.slice(0, 4), ['gmail', 'labels', 'modify', 't1']);
+    await assert.rejects(adapter.modifyMessageLabels('me@example.com', '', {}), /messageId/);
+    assert.equal(calls.length, 2);
+  });
+
+  it('does not report malformed, truncated, or unidentified snapshots as complete', async () => {
+    const { adapter } = fakeAdapter([{}, { messages: [{}] }, { messages: 'bad' },
+      { messages: [], nextPageToken: 'more' }, { messages: [] }]);
+    for (const complete of [false, false, false, false, true]) {
+      assert.equal((await adapter.searchAllMailbox('me@example.com', 'in:inbox')).complete, complete);
+    }
+  });
   it('uses native Gmail draft commands and binds all composed text to flags', async () => {
     const { adapter, calls } = fakeAdapter([
       { drafts: [{ id: 'r-1', messageId: 'm1' }], nextPageToken: 'next' },

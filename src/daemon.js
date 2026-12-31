@@ -1,4 +1,3 @@
-import { scan } from './scan.js';
 import { getActiveAccounts, getScanSearchQuery, loadConfig } from './config.js';
 import { startActionListener, stopActionListener } from './slack-actions.js';
 import { startApiServer } from './api.js';
@@ -19,36 +18,10 @@ export function resolveDaemonIntervals(opts = {}, config = {}) {
   };
 }
 
-async function runScanCycle(accounts, searchQuery) {
-  for (const account of accounts) {
-    try {
-      await scan(account, { searchQuery });
-    } catch (err) {
-      console.error(`[winnow/daemon] Scan error (${account}): ${err.message}`);
-    }
-  }
-}
-
 function startSlackActionsInBackground() {
   startActionListener().catch(err => {
     console.error(`[winnow/daemon] Slack action listener failed: ${err.message}`);
   });
-}
-
-function guarded(fn, label) {
-  let running = false;
-  return async () => {
-    if (running) {
-      console.warn(`[winnow/daemon] Previous ${label} cycle still running — skipping tick`);
-      return;
-    }
-    running = true;
-    try {
-      await fn();
-    } finally {
-      running = false;
-    }
-  };
 }
 
 export async function startDaemon(opts = {}) {
@@ -64,15 +37,19 @@ export async function startDaemon(opts = {}) {
   const apiServer = await startApiServer();
   startSlackActionsInBackground();
 
-  const scanCycle = guarded(() => runScanCycle(accounts, scanSearchQuery), 'scan');
-  // History sync includes cursor-expiry/daily snapshot recovery. Do not run
-  // hundreds of redundant per-message repair reads ahead of the next tick.
-  const syncCycle = guarded(() => refreshMailboxes(), 'sync');
-
-  const scanTimer = setInterval(scanCycle, scanIntervalSec * 1000);
-  const syncTimer = setInterval(syncCycle, syncIntervalSec * 1000);
-  void scanCycle();
-  void syncCycle();
+  // One snapshot normally serves both jobs. MailboxSync owns the in-flight
+  // work per account, including explicit app refreshes.
+  const combined = scanIntervalSec === syncIntervalSec;
+  const poll = options => refreshMailboxes(options).catch(() => {
+    console.error('[winnow/daemon] Mailbox poll failed; will retry');
+  });
+  const syncTimer = setInterval(() => poll({
+    force: true, scanQuery: combined ? scanSearchQuery : undefined,
+  }), syncIntervalSec * 1000);
+  const scanTimer = combined ? null : setInterval(() => poll({
+    scanOnly: true, scanQuery: scanSearchQuery,
+  }), scanIntervalSec * 1000);
+  void poll({ force: true, scanQuery: scanSearchQuery });
 
   const shutdown = async (sig) => {
     console.log(`\n[winnow/daemon] ${sig} received — stopping daemon`);
