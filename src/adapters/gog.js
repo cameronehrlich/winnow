@@ -540,6 +540,16 @@ export class GogAdapter extends GmailAdapter {
     return this.#runJson(args, { force: true });
   }
 
+  // "labels modify" operates on a whole thread. Automatic triage owns
+  // just the message it evaluated, including when more replies arrive.
+  async modifyMessageLabels(account, messageId, { add = [], remove = [] }) {
+    const args = ['gmail', 'batch', 'modify', '--account', validateAccount(account)];
+    if (add.length) args.push('--add', add.join(','));
+    if (remove.length) args.push('--remove', remove.join(','));
+    args.push('--', validateGmailId(messageId, 'messageId'));
+    return this.#runJson(args, { force: true });
+  }
+
   async ensureLabel(account, labelName) {
     const safeAccount = validateAccount(account);
     const safeLabelName = requireString(labelName, 'labelName', 225);

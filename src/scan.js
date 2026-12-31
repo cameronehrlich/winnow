@@ -178,7 +178,11 @@ export async function scan(account, opts = {}) {
   console.log(`[winnow] Found ${messages.length} ${suppliedMessages ? 'synchronized' : 'unread'} messages`);
 
   for (const msg of messages) {
-    const messageKey = msg.id || msg.threadId;
+    const messageKey = msg?.id;
+    if (!messageKey) {
+      errors.push(new Error('Missing Gmail message ID'));
+      continue;
+    }
     if (processed && (processed.has(messageKey) || !claimProcessing(messageKey))) continue;
 
     try {
@@ -228,7 +232,7 @@ export async function scan(account, opts = {}) {
       } else {
         if (result.archive) {
           // Archive + mark read + label
-          await adapter.modifyLabels(account, msg.threadId, {
+          await adapter.modifyMessageLabels(account, messageKey, {
             add: [LABEL_MAP.archived],
             remove: ['INBOX', 'UNREAD'],
           });
@@ -245,7 +249,7 @@ export async function scan(account, opts = {}) {
           // Ensure ephemeral emails are archived
           if (!result.archive) {
             console.log(`[winnow] Ephemeral email — auto-archiving`);
-            await adapter.modifyLabels(account, msg.threadId, {
+            await adapter.modifyMessageLabels(account, messageKey, {
               add: [LABEL_MAP.archived],
               remove: ['INBOX', 'UNREAD'],
             });

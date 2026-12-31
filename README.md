@@ -199,6 +199,8 @@ first, the scheduled scan waits for that account. Custom scan intervals
 use the same per-account queue. Other accounts can keep working.
 
 Before classifying a message, Winnow checks the exact Gmail message ID.
+An automatic archive marks only that message read and removes it from
+the inbox. Other replies in the thread keep their own labels and rules.
 A failed read or label change leaves the history cursor in place for retry.
 Completed changes still clear stale notifications. An incomplete snapshot
 cannot establish that a message has left the inbox. A full sync runs daily

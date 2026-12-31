@@ -18,7 +18,7 @@ function makeAdapter(messages = []) {
       const msg = messages.find(entry => (entry.id || entry.threadId) === id || entry.threadId === id);
       return msg ? { ...msg, headers: msg.headers || {} } : null;
     },
-    modifyLabels: async () => {},
+    modifyMessageLabels: async () => {},
   };
 }
 
@@ -37,6 +37,19 @@ afterEach(() => {
 });
 
 describe('scan execution controls', () => {
+  it('rejects a missing message ID before claiming or fetching a thread', async () => {
+    const adapter = makeAdapter([{ threadId: 'thread' }]);
+    let reads = 0;
+    adapter.getMessage = async (_, id) => { reads++; return { id }; };
+    await assert.rejects(scan('me@example.com', {
+      adapter, sendPush: false, runHooks: false, postToFeed: false,
+      classifyEmailFn: async () => ({ archive: false }),
+    }), /1 message/);
+    assert.equal(reads, 0);
+    assert.deepEqual(loadState().processingIds, {});
+    assert.deepEqual(loadState().processedIds, []);
+  });
+
   it('does not repeat an exact Gmail read just because no unsubscribe link exists', async () => {
     const adapter = makeAdapter([{ id: 'm', threadId: 't', subject: 'Hello' }]);
     let reads = 0;
@@ -93,7 +106,7 @@ describe('scan execution controls', () => {
   it('finishes later messages after a Gmail write fails and retries only the failure', async () => {
     const adapter = makeAdapter(['a','b'].map(id => ({ id, threadId: id, subject: id })));
     const writes = [];
-    adapter.modifyLabels = async (_, id) => {
+    adapter.modifyMessageLabels = async (_, id) => {
       writes.push(id);
       if (writes.length === 1) throw new Error('failed first archive');
     };
@@ -437,8 +450,11 @@ On Mon, Jul 13, 2026 at 8:14 AM Account Team <accounts@example.com> wrote:
       id: 'm-ephemeral', threadId: 't-ephemeral', subject: 'Code 123456',
       from: 'Security <security@example.com>', snippet: 'Verification code 123456', headers: {},
     }];
+    const adapter = makeAdapter(messages);
+    const archived = [];
+    adapter.modifyMessageLabels = async (_, id) => { archived.push(id); };
     await scan('me@example.com', {
-      adapter: makeAdapter(messages),
+      adapter,
       config: { scan: { max_messages: 10 } },
       classifyEmailFn: async () => ({
         archive: false, confidence: 95, reason: 'Short-lived verification code',
@@ -452,6 +468,7 @@ On Mon, Jul 13, 2026 at 8:14 AM Account Team <accounts@example.com> wrote:
       postToFeed: false, sendPush: false, runHooks: false,
     });
 
+    assert.deepEqual(archived, ['m-ephemeral']);
     const item = listEmailItems({ limit: 1 }).items[0];
     assert.equal(item.handlingDecision.effect, 'archive');
     assert.equal(item.handlingDecision.basis, 'ephemeral');

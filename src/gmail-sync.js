@@ -2,6 +2,7 @@ import { GogAdapter, normalizeGogMessage } from './adapters/gog.js';
 import { emailBodyCache } from './email-body-cache.js';
 import { getAccountConfig } from './config.js';
 import { scan } from './scan.js';
+import { discoverUnsubscribeMethods } from './unsubscribe-discovery.js';
 import { syncSlackDeliveryForItem } from './reconcile.js';
 import { backfillRecentSentMetadata, indexGmailMessageMetadata } from './gmail-metadata.js';
 import {
@@ -38,11 +39,43 @@ function readStateFor(message) {
   return labelsFor(message).includes('UNREAD') ? 'unread' : 'read';
 }
 
+// Hydrated scans reuse this one read. Keep the fields needed by exact rules
+// and unsubscribe discovery ahead of the general 100-header limit.
+const TRIAGE_HEADERS = new Set(['from', 'subject', 'list-id', 'list-unsubscribe', 'list-unsubscribe-post']);
+
+function triageHeaders(raw, normalized) {
+  const priority = {};
+  function keep(name, value) {
+    if (typeof name !== 'string' || typeof value !== 'string') return;
+    const key = name.toLowerCase();
+    if (TRIAGE_HEADERS.has(key)) priority[key] = value.slice(0, 10_000);
+  }
+  for (const fields of [raw.message?.payload?.headers, raw.message?.headers, raw.payload?.headers, raw.headers]) {
+    if (Array.isArray(fields)) {
+      for (const field of fields) keep(field?.name, field?.value);
+    } else if (fields && typeof fields === 'object') {
+      for (const [name, value] of Object.entries(fields)) keep(name, value);
+    }
+  }
+
+  // gog can return the header-derived URL separately. Keep only a validated
+  // method in the private headers, never the raw response in the body cache.
+  if (raw.unsubscribe || raw.message?.unsubscribe) {
+    const { preferred } = discoverUnsubscribeMethods({
+      headers: priority, unsubscribe: raw.unsubscribe, message: { unsubscribe: raw.message?.unsubscribe },
+    });
+    if (preferred && preferred.url.length <= 4096) priority['list-unsubscribe'] = `<${preferred.url}>`;
+  }
+  const rest = Object.entries(normalized).filter(([name]) => !Object.hasOwn(priority, name));
+  return Object.fromEntries([...Object.entries(priority), ...rest].slice(0, 100));
+}
+
 function normalizeFetchedMessage(value, expectedId, includeHtml = false) {
   const message = normalizeGogMessage(value, { includeHtml });
   if (!message.id || message.id !== String(expectedId)) {
     throw new Error('Gmail returned an incomplete or mismatched message');
   }
+  if (includeHtml) message.headers = triageHeaders(value, message.headers);
   return message;
 }
 
